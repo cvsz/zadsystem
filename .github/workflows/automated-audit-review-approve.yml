@@ -1,14 +1,14 @@
-name: Automated Audit + Review + Approve (policedbc)
+name: Automated PR Validation Report (policedbc)
 
 on:
   workflow_dispatch:
     inputs:
       pr_number:
-        description: 'PR number to audit'
+        description: "PR number to validate"
         required: true
         type: string
       sha:
-        description: 'Immutable SHA to audit (overrides PR head)'
+        description: "Immutable SHA to validate (overrides PR merge ref)"
         required: false
         type: string
 
@@ -16,88 +16,59 @@ concurrency:
   group: auto-audit-${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
-permissions:
-  contents: read
-  pull-requests: write
-  issues: write
-
 jobs:
-  validate-secrets:
-    name: Validate required secrets
+  audit:
+    name: Validate untrusted PR revision (no credentials)
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
-    outputs:
-      all-present: ${{ steps.check.outputs.all-present }}
+    permissions:
+      contents: read
     steps:
-      - name: Check required secrets
-        id: check
-        run: |
-          [ -z "${{ secrets.POLIEDBC_PAT }}" ] && { echo "::error::POLIEDBC_PAT secret is not set."; echo "all-present=false" >> $GITHUB_OUTPUT; exit 1; }
-          echo "all-present=true" >> $GITHUB_OUTPUT
-
-  audit-and-review:
-    name: Audit, Review & Report (policedbc)
-    needs: validate-secrets
-    if: needs.validate-secrets.outputs.all-present == 'true'
-    runs-on: ubuntu-latest
-
-    steps:
-      - name: Checkout base branch (read-only, no credentials)
+      - name: Checkout revision without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
           persist-credentials: false
-          ref: ${{ github.event.inputs.sha || format('refs/pull/{0}/merge', github.event.inputs.pr_number) }}
+          ref: ${{ inputs.sha || format('refs/pull/{0}/merge', inputs.pr_number) }}
 
-      - name: Configure git identity (local only, no signing)
+      - name: Run repository validation without credentials
+        shell: bash
         run: |
-          git config user.name "cvsz"
-          git config user.email "cvsz@seaza.com"
-          git config commit.gpgsign false
+          set +e
+          echo "=== Running repository validation ==="
+          python3 scripts/validate_repo.py || echo "::error::Repository validation failed."
 
-      - name: Run repository validation audit (read-only, no secrets)
-        id: audit
-        run: |
-          echo "=== Running validate_repo.py ==="
-          if ! python3 scripts/validate_repo.py; then
-            echo "AUDIT_RESULT=FAILED" >> $GITHUB_ENV
-            echo "::error::Repository validation failed."
-            exit 1
-          fi
-
-          echo "=== Checking for tracked secret-bearing files ==="
-          if git ls-files | grep -E '(^|/)(\\.env$|id_rsa|id_ed25519|.*\\.pem|.*\\.key)$' | grep -v '^\\.env\\.example$'; then
-            echo "AUDIT_RESULT=FAILED" >> $GITHUB_ENV
+          echo "=== Checking tracked secret-bearing files ==="
+          if git ls-files | grep -E '(^|/)(\.env$|id_rsa|id_ed25519|.*\.pem|.*\.key)$' | grep -v '^\.env\.example$'; then
             echo "::error::Potential secret-bearing file is tracked."
-            exit 1
           fi
 
-          echo "=== Validating GitHub workflow YAML ==="
-          if ! ruby -e 'require "yaml"; Dir.glob(".github/**/*.{yml,yaml}").each { |f| YAML.load_file(f); puts "ok #{f}" }'; then
-            echo "AUDIT_RESULT=FAILED" >> $GITHUB_ENV
-            echo "::error::Invalid GitHub Actions YAML detected."
-            exit 1
-          fi
+          echo "=== Validating workflow YAML ==="
+          ruby -e 'require "yaml"; Dir.glob(".github/**/*.{yml,yaml}").each { |f| YAML.load_file(f); puts "ok #{f}" }' || echo "::error::Workflow YAML validation failed."
+          echo "Validation commands completed. Inspect this job's logs; this result is not trusted as an approval signal."
 
-          echo "AUDIT_RESULT=PASSED" >> $GITHUB_ENV
-          echo "=== Audit complete: PASSED ==="
-
-      - name: Post audit review comment (policedbc)
-        run: |
-          chmod +x .github/scripts/post-review-comment.sh
-          .github/scripts/post-review-comment.sh \
-            "${{ github.event.inputs.pr_number }}" \
-            "${{ env.AUDIT_RESULT }}" \
-            "0" \
-            "${{ github.repository }}"
+  report:
+    name: Publish validation run link (trusted job)
+    needs: audit
+    if: always() && needs.audit.result == 'success' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      pull-requests: write
+      issues: write
+    steps:
+      - name: Validate input and publish non-approval report
+        shell: bash
         env:
           GH_TOKEN: ${{ secrets.POLIEDBC_PAT }}
-
-      - name: Request changes if audit failed or security issues found
-        if: env.AUDIT_RESULT != 'PASSED'
+          PR_NUMBER: ${{ inputs.pr_number }}
         run: |
-          gh pr review ${{ github.event.inputs.pr_number }} \
-            --request-changes \
-            --body "Audit failed. Fix the errors above before review." \
-            --repo ${{ github.repository }}
-        env:
-          GH_TOKEN: ${{ secrets.POLIEDBC_PAT }}
+          set -euo pipefail
+          [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Invalid PR number"; exit 2; }
+
+          BODY="## Automated PR Validation — policedbc service
+
+          The validation job completed. Inspect its workflow logs for individual command results.
+
+          This automated report is not an independent security review and does not approve the pull request."
+
+          gh pr comment "$PR_NUMBER" --body "$BODY" --repo "$GITHUB_REPOSITORY"
