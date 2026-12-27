@@ -23,8 +23,6 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: read
-    outputs:
-      audit-result: ${{ steps.audit.outputs.audit-result }}
     steps:
       - name: Checkout revision without persisted credentials
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -34,28 +32,23 @@ jobs:
           ref: ${{ inputs.sha || format('refs/pull/{0}/merge', inputs.pr_number) }}
 
       - name: Run repository validation without credentials
-        id: audit
         shell: bash
         run: |
           set +e
-          result=PASSED
-
           echo "=== Running repository validation ==="
-          python3 scripts/validate_repo.py || result=FAILED
+          python3 scripts/validate_repo.py || echo "::error::Repository validation failed."
 
           echo "=== Checking tracked secret-bearing files ==="
           if git ls-files | grep -E '(^|/)(\.env$|id_rsa|id_ed25519|.*\.pem|.*\.key)$' | grep -v '^\.env\.example$'; then
-            result=FAILED
+            echo "::error::Potential secret-bearing file is tracked."
           fi
 
           echo "=== Validating workflow YAML ==="
-          ruby -e 'require "yaml"; Dir.glob(".github/**/*.{yml,yaml}").each { |f| YAML.load_file(f); puts "ok #{f}" }' || result=FAILED
-
-          echo "audit-result=$result" >> "$GITHUB_OUTPUT"
-          echo "Untrusted revision validation result: $result"
+          ruby -e 'require "yaml"; Dir.glob(".github/**/*.{yml,yaml}").each { |f| YAML.load_file(f); puts "ok #{f}" }' || echo "::error::Workflow YAML validation failed."
+          echo "Validation commands completed. Inspect this job's logs; this result is not trusted as an approval signal."
 
   report:
-    name: Publish validation result (trusted job)
+    name: Publish validation run link (trusted job)
     needs: audit
     if: always() && needs.audit.result == 'success' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
@@ -68,20 +61,14 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.POLIEDBC_PAT }}
           PR_NUMBER: ${{ inputs.pr_number }}
-          AUDIT_RESULT: ${{ needs.audit.outputs.audit-result }}
         run: |
           set -euo pipefail
           [[ "$PR_NUMBER" =~ ^[1-9][0-9]*$ ]] || { echo "::error::Invalid PR number"; exit 2; }
-          [[ "$AUDIT_RESULT" == "PASSED" || "$AUDIT_RESULT" == "FAILED" ]] || { echo "::error::Missing audit result"; exit 2; }
 
           BODY="## Automated PR Validation — policedbc service
 
-          Untrusted PR revision validation result: **$AUDIT_RESULT**.
+          The validation job completed. Inspect its workflow logs for individual command results.
 
-          This is an automated validation report only. It is not an independent security review and does not approve the pull request."
+          This automated report is not an independent security review and does not approve the pull request."
 
           gh pr comment "$PR_NUMBER" --body "$BODY" --repo "$GITHUB_REPOSITORY"
-
-          if [[ "$AUDIT_RESULT" == "FAILED" ]]; then
-            gh pr review "$PR_NUMBER" --request-changes --body "Automated validation failed. This is not a substitute for independent security review." --repo "$GITHUB_REPOSITORY"
-          fi
